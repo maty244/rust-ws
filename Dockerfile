@@ -1,5 +1,5 @@
 # ── Build stage ──────────────────────────────────────────────────────────────
-FROM rust:1.87-alpine AS builder
+FROM rust:1.88-alpine AS builder
 
 ARG TARGETARCH
 
@@ -8,8 +8,6 @@ WORKDIR /app
 
 # Cachear dependencias antes de copiar el src
 COPY Cargo.toml Cargo.lock ./
-COPY build.rs ./
-COPY proto ./proto
 RUN mkdir src && echo "fn main() {}" > src/main.rs
 RUN case "$TARGETARCH" in \
       "amd64") export RUST_TARGET="x86_64-unknown-linux-musl" ;; \
@@ -37,6 +35,5 @@ FROM scratch
 COPY --from=builder /websocket /websocket
 
 EXPOSE 3001
-EXPOSE 50051
 
 CMD ["/websocket"]

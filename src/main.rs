@@ -1,50 +1,55 @@
-use axum::{Router, routing::{get, post}, http::StatusCode};
+use axum::{
+    Router,
+    http::StatusCode,
+    routing::{get, post},
+};
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::{RwLock, broadcast};
 use tower_http::cors::{Any, CorsLayer};
-use tracing::{error, info};
-use tonic::transport::Server;
+use tracing::info;
 
 mod handlers;
-mod grpc;
 mod models;
 
 use handlers::emit::emit_handler;
-use handlers::grpc::EventBridgeService;
 use handlers::websocket::ws_handler;
-use grpc::eventbridge::event_bridge_server::EventBridgeServer;
 use models::event::Event;
 
 pub struct AppState {
     pub tx: broadcast::Sender<Event>,
-    latest_dashboard_tickets_por_estado: RwLock<Option<Event>>,
+    latest_dashboard_snapshots: RwLock<HashMap<String, Event>>,
 }
 
 impl AppState {
     pub async fn publish(&self, event: Event) -> usize {
         self.remember_snapshot(&event).await;
-        match self.tx.send(event) {
-            Ok(receivers) => receivers,
-            Err(_) => 0,
-        }
+        self.tx.send(event).unwrap_or_else(|_| 0)
     }
 
-    pub async fn latest_dashboard_tickets_por_estado(&self) -> Option<Event> {
-        self.latest_dashboard_tickets_por_estado.read().await.clone()
+    pub async fn latest_dashboard_snapshots(&self) -> Vec<Event> {
+        let mut snapshots = self
+            .latest_dashboard_snapshots
+            .read()
+            .await
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        snapshots.sort_by(|a, b| a.event_type.cmp(&b.event_type));
+        snapshots
     }
 
     async fn remember_snapshot(&self, event: &Event) {
-        if event.event_type != "dashboard.tickets_por_estado.updated" {
+        if !event.event_type.starts_with("dashboard.") || !event.event_type.ends_with(".updated") {
             return;
         }
 
-        let mut guard = self.latest_dashboard_tickets_por_estado.write().await;
-        *guard = Some(event.clone());
+        let mut guard = self.latest_dashboard_snapshots.write().await;
+        guard.insert(event.event_type.clone(), event.clone());
     }
 }
 
 const DEFAULT_BIND_ADDR: &str = "0.0.0.0:3001";
-const DEFAULT_GRPC_BIND_ADDR: &str = "0.0.0.0:50051";
 const DEFAULT_BROADCAST_CAPACITY: usize = 4096;
 
 #[tokio::main]
@@ -66,7 +71,7 @@ async fn main() {
 
     let state = Arc::new(AppState {
         tx,
-        latest_dashboard_tickets_por_estado: RwLock::new(None),
+        latest_dashboard_snapshots: RwLock::new(HashMap::new()),
     });
 
     let cors = CorsLayer::new()
@@ -81,27 +86,11 @@ async fn main() {
         .layer(cors)
         .with_state(state.clone());
 
-    let addr = std::env::var("WS_BIND_ADDR")
-        .unwrap_or_else(|_| DEFAULT_BIND_ADDR.to_string());
-    let grpc_addr = std::env::var("WS_GRPC_BIND_ADDR")
-        .unwrap_or_else(|_| DEFAULT_GRPC_BIND_ADDR.to_string());
+    let addr = std::env::var("WS_BIND_ADDR").unwrap_or_else(|_| DEFAULT_BIND_ADDR.to_string());
     info!(
-        "Listening on {} and gRPC {} with broadcast capacity {}",
-        addr, grpc_addr, broadcast_capacity
+        "Listening on {} with broadcast capacity {}",
+        addr, broadcast_capacity
     );
-
-    let grpc_state = state.clone();
-    let grpc_addr_parsed = grpc_addr.parse().expect("invalid gRPC bind address");
-    tokio::spawn(async move {
-        let service = EventBridgeService::new(grpc_state);
-        if let Err(err) = Server::builder()
-            .add_service(EventBridgeServer::new(service))
-            .serve(grpc_addr_parsed)
-            .await
-        {
-            error!("gRPC server failed: {}", err);
-        }
-    });
 
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
     axum::serve(listener, app).await.unwrap();
@@ -109,4 +98,41 @@ async fn main() {
 
 async fn health_handler() -> StatusCode {
     StatusCode::OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn event(event_type: &str) -> Event {
+        Event {
+            event_type: event_type.to_string(),
+            payload: json!({"resource": event_type}),
+            timestamp: "2026-07-22T12:00:00Z".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn retains_every_dashboard_snapshot_but_not_transient_events() {
+        let (tx, _) = broadcast::channel(16);
+        let state = AppState {
+            tx,
+            latest_dashboard_snapshots: RwLock::new(HashMap::new()),
+        };
+
+        state
+            .publish(event("dashboard.tickets_por_estado.updated"))
+            .await;
+        state.publish(event("dashboard.operacional.updated")).await;
+        state.publish(event("ticket.creado")).await;
+
+        let snapshots = state.latest_dashboard_snapshots().await;
+        assert_eq!(snapshots.len(), 2);
+        assert_eq!(snapshots[0].event_type, "dashboard.operacional.updated");
+        assert_eq!(
+            snapshots[1].event_type,
+            "dashboard.tickets_por_estado.updated"
+        );
+    }
 }

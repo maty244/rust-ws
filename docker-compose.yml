@@ -5,10 +5,8 @@ services:
     container_name: ${WS_CONTAINER_NAME:-realtime-ws}
     ports:
       - "${WS_HOST_PORT:-3001}:${WS_CONTAINER_PORT:-3001}"
-      - "${WS_GRPC_HOST_PORT:-50051}:${WS_GRPC_CONTAINER_PORT:-50051}"
     environment:
       RUST_LOG: "${RUST_LOG:-websocket=warn}"
       WS_BIND_ADDR: "0.0.0.0:${WS_CONTAINER_PORT:-3001}"
-      WS_GRPC_BIND_ADDR: "0.0.0.0:${WS_GRPC_CONTAINER_PORT:-50051}"
       WS_BROADCAST_CAPACITY: "${WS_BROADCAST_CAPACITY:-4096}"
     restart: unless-stopped
